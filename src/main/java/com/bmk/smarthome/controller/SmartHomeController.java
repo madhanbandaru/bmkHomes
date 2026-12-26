@@ -14,8 +14,6 @@ import org.springframework.web.bind.annotation.*;
 import java.time.LocalDateTime;
 import java.util.*;
 
-import static jdk.internal.org.jline.reader.impl.LineReaderImpl.CompletionType.List;
-
 @RestController
 @RequestMapping("/api")
 @CrossOrigin(origins = "*")
