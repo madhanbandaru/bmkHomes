@@ -343,7 +343,6 @@ public class SmartHomeController {
         ));
     }
 
-    // 8. Admin: View All Active & Pending Members (ADMIN pinned first)
     @GetMapping("/homes/{homeId}/members")
     public ResponseEntity<?> getMembers(@RequestHeader("Authorization") String token, @PathVariable Long homeId) {
         User admin = userRepo.findBySessionToken(token).orElseThrow();
@@ -352,29 +351,35 @@ public class SmartHomeController {
             return ResponseEntity.status(403).body(Map.of("error", "Admin only"));
         }
 
-        List> result = new ArrayList<>();
+        var admins = new ArrayList<>();
+        var others = new ArrayList<>();
+
         for (HomeMember m : memberRepo.findByHomeId(homeId)) {
-            userRepo.findById(m.getUserId()).ifPresent(u -> {
-                Map<String, Object> map = new HashMap<>();
-                map.put("userId", u.getId());
-                map.put("name", crypto.decrypt(u.getEncryptedName()));
-                map.put("email", crypto.decrypt(u.getEncryptedEmail()));
-                map.put("gender", u.getGender());
-                map.put("role", m.getRole());
-                map.put("status", m.getStatus());
-                map.put("lastActiveAt", u.getLastActiveAt());
-                map.put("isLoggedIn", u.getSessionToken() != null);
-                result.add(map);
-            });
+            User u = userRepo.findById(m.getUserId()).orElse(null);
+            if (u == null) continue;
+
+            Map<String, Object> map = new HashMap<>();
+            map.put("userId", u.getId());
+            map.put("name", crypto.decrypt(u.getEncryptedName()));
+            map.put("email", crypto.decrypt(u.getEncryptedEmail()));
+            map.put("gender", u.getGender());
+            map.put("role", m.getRole());
+            map.put("status", m.getStatus());
+            map.put("lastActiveAt", u.getLastActiveAt());
+            map.put("isLoggedIn", u.getSessionToken() != null);
+
+            if ("ADMIN".equalsIgnoreCase(Objects.toString(m.getRole(), ""))) {
+                admins.add(map);
+            } else {
+                others.add(map);
+            }
         }
-        result.sort((a, b) -> {
-            int aAdm = "ADMIN".equals(a.get("role")) ? 0 : 1;
-            int bAdm = "ADMIN".equals(b.get("role")) ? 0 : 1;
-            return Integer.compare(aAdm, bAdm);
-        });
+
+        var result = new ArrayList<>();
+        result.addAll(admins);
+        result.addAll(others);
         return ResponseEntity.ok(result);
     }
-
     // 9. Admin: Approve / Guest / Force Logout / Revoke Member
     @PutMapping("/homes/{homeId}/members/{targetUserId}")
     public ResponseEntity<?> manageMember(@RequestHeader("Authorization") String token,
