@@ -11,6 +11,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
 
@@ -35,7 +36,79 @@ public class SmartHomeController {
         this.crypto = crypto;
     }
 
-    // 10. Google OAuth Login / Auto-Register (Linked by googleId + emailHash)
+    // 1. Health Check (for Render & UptimeRobot)
+    @GetMapping("/health")
+    public Map<String, String> health() {
+        return Map.of("status", "UP", "service", "BMK Smart Home Backend");
+    }
+
+    // 2. Register (Name & Email Encrypted + Password Hashed)
+    @PostMapping("/auth/register")
+    public ResponseEntity<?> register(@RequestBody Map<String, String> req) {
+        String rawEmail = req.get("email");
+        String rawPassword = req.get("password");
+        if (rawEmail == null || rawEmail.isBlank() || rawPassword == null || rawPassword.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Email and password are required"));
+        }
+
+        String normalizedEmail = rawEmail.trim().toLowerCase(Locale.ROOT);
+        String emailHash = crypto.sha256(normalizedEmail);
+        Optional<User> existingOpt = userRepo.findByEmailHash(emailHash);
+        if (existingOpt.isPresent()) {
+            User existing = existingOpt.get();
+            if (existing.getPasswordHash() == null && existing.getGoogleId() != null) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "error", "This email is registered with Google. Sign in with Google or use Forgot Password."
+                ));
+            }
+            return ResponseEntity.badRequest().body(Map.of("error", "Email already registered"));
+        }
+
+        User user = new User();
+        user.setEncryptedName(crypto.encrypt(req.getOrDefault("name", "BMK User")));
+        user.setEncryptedEmail(crypto.encrypt(normalizedEmail));
+        user.setEmailHash(emailHash);
+        user.setPasswordHash(crypto.hashPassword(rawPassword));
+        user.setGender(req.getOrDefault("gender", "OTHER").toUpperCase());
+        user.setAuthProvider("LOCAL");
+        user.setSessionToken(UUID.randomUUID().toString());
+        user.setLastActiveAt(LocalDateTime.now());
+        userRepo.save(user);
+
+        return ResponseEntity.ok(buildAuthResponse(user, null));
+    }
+
+    // 3. Login (Always allows ADMIN / MEMBER / GUEST even without home or nodes)
+    @PostMapping("/auth/login")
+    public ResponseEntity<?> login(@RequestBody Map<String, String> req) {
+        String email = req.get("email");
+        String password = req.get("password");
+        if (email == null || password == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Email and password are required"));
+        }
+
+        String normalizedEmail = email.trim().toLowerCase(Locale.ROOT);
+        String emailHash = crypto.sha256(normalizedEmail);
+        Optional<User> opt = userRepo.findByEmailHash(emailHash);
+
+        if (opt.isEmpty() || opt.get().getPasswordHash() == null
+                || !crypto.verifyPassword(password, opt.get().getPasswordHash())) {
+            return ResponseEntity.status(401).body(Map.of(
+                    "error", "Invalid email or password (or sign in with Google)"
+            ));
+        }
+
+        User user = opt.get();
+        HomeMember activeMembership = pickBestMembership(user.getId());
+
+        user.setSessionToken(UUID.randomUUID().toString());
+        user.setLastActiveAt(LocalDateTime.now());
+        userRepo.save(user);
+
+        return ResponseEntity.ok(buildAuthResponse(user, activeMembership));
+    }
+
+    // 4. Google OAuth Login / Auto-Register (Linked by googleId + emailHash)
     @PostMapping("/auth/google")
     public ResponseEntity<?> googleAuth(@RequestBody Map<String, String> req) {
         String idToken = req.get("idToken");
@@ -109,18 +182,7 @@ public class SmartHomeController {
                 user = userRepo.save(user);
             }
 
-            List<HomeMember> memberships = memberRepo.findAllByUserIdOrderByIdDesc(user.getId());
-            HomeMember activeMembership = memberships.stream()
-                    .filter(m -> "APPROVED".equals(m.getStatus()))
-                    .findFirst()
-                    .orElse(memberships.isEmpty() ? null : memberships.get(0));
-
-            if (activeMembership != null && !"APPROVED".equals(activeMembership.getStatus())) {
-                return ResponseEntity.status(403).body(Map.of(
-                        "error", "Admin approval pending or access revoked",
-                        "status", activeMembership.getStatus()
-                ));
-            }
+            HomeMember activeMembership = pickBestMembership(user.getId());
 
             user.setSessionToken(UUID.randomUUID().toString());
             user.setLastActiveAt(LocalDateTime.now());
@@ -132,6 +194,23 @@ public class SmartHomeController {
         }
     }
 
+    // 5. Check Access (Only blocks when sessionToken is cleared / force-logged-out)
+    @GetMapping("/auth/check-access")
+    public ResponseEntity<?> checkAccess(@RequestHeader("Authorization") String token) {
+        Optional<User> opt = userRepo.findBySessionToken(token);
+        if (opt.isEmpty()) {
+            return ResponseEntity.status(401).body(Map.of("error", "Session expired or logged out by Admin"));
+        }
+
+        User user = opt.get();
+        HomeMember activeMembership = pickBestMembership(user.getId());
+        String status = activeMembership != null ? activeMembership.getStatus() : "NO_HOME";
+
+        user.setLastActiveAt(LocalDateTime.now());
+        userRepo.save(user);
+        return ResponseEntity.ok(Map.of("status", status));
+    }
+
     @PostMapping("/auth/forgot-password")
     public ResponseEntity<?> forgotPassword(@RequestBody Map<String, String> req) {
         String email = req.get("email");
@@ -139,7 +218,8 @@ public class SmartHomeController {
             return ResponseEntity.badRequest().body(Map.of("error", "Email is required"));
         }
 
-        String emailHash = crypto.sha256(email);
+        String normalizedEmail = email.trim().toLowerCase(Locale.ROOT);
+        String emailHash = crypto.sha256(normalizedEmail);
         Optional<User> opt = userRepo.findByEmailHash(emailHash);
 
         if (opt.isEmpty()) {
@@ -152,7 +232,7 @@ public class SmartHomeController {
         user.setResetOtpExpiresAt(LocalDateTime.now().plusMinutes(10));
         userRepo.save(user);
 
-        System.out.println("BMK RESET OTP for " + email.trim().toLowerCase() + ": " + otp);
+        System.out.println("BMK RESET OTP for " + normalizedEmail + ": " + otp);
 
         return ResponseEntity.ok(Map.of("message", "OTP sent to your email (valid for 10 mins)."));
     }
@@ -167,7 +247,8 @@ public class SmartHomeController {
             return ResponseEntity.badRequest().body(Map.of("error", "Email, OTP, and password (min 6 chars) are required"));
         }
 
-        Optional<User> opt = userRepo.findByEmailHash(crypto.sha256(email));
+        String normalizedEmail = email.trim().toLowerCase(Locale.ROOT);
+        Optional<User> opt = userRepo.findByEmailHash(crypto.sha256(normalizedEmail));
         if (opt.isEmpty()) {
             return ResponseEntity.status(400).body(Map.of("error", "Invalid OTP or email"));
         }
@@ -194,113 +275,7 @@ public class SmartHomeController {
         return ResponseEntity.ok(Map.of("message", "Password updated. Please login with your new password."));
     }
 
-    // 1. Health Check (for Render & UptimeRobot)
-    @GetMapping("/health")
-    public Map<String, String> health() {
-        return Map.of("status", "UP", "service", "BMK Smart Home Backend");
-    }
-
-    // 2. Register (Name & Email Encrypted + Password Hashed)
-    @PostMapping("/auth/register")
-    public ResponseEntity<?> register(@RequestBody Map<String, String> req) {
-        String rawEmail = req.get("email");
-        String rawPassword = req.get("password");
-        if (rawEmail == null || rawEmail.isBlank() || rawPassword == null || rawPassword.isBlank()) {
-            return ResponseEntity.badRequest().body(Map.of("error", "Email and password are required"));
-        }
-
-        String normalizedEmail = rawEmail.trim().toLowerCase(Locale.ROOT);
-        String emailHash = crypto.sha256(normalizedEmail);
-        Optional<User> existingOpt = userRepo.findByEmailHash(emailHash);
-        if (existingOpt.isPresent()) {
-            User existing = existingOpt.get();
-            if (existing.getPasswordHash() == null && existing.getGoogleId() != null) {
-                return ResponseEntity.badRequest().body(Map.of(
-                        "error", "This email is registered with Google. Sign in with Google or use Forgot Password."
-                ));
-            }
-            return ResponseEntity.badRequest().body(Map.of("error", "Email already registered"));
-        }
-
-        User user = new User();
-        user.setEncryptedName(crypto.encrypt(req.getOrDefault("name", "BMK User")));
-        user.setEncryptedEmail(crypto.encrypt(normalizedEmail));
-        user.setEmailHash(emailHash);
-        user.setPasswordHash(crypto.hashPassword(rawPassword));
-        user.setGender(req.getOrDefault("gender", "OTHER").toUpperCase());
-        user.setAuthProvider("LOCAL");
-        user.setSessionToken(UUID.randomUUID().toString());
-        user.setLastActiveAt(LocalDateTime.now());
-        userRepo.save(user);
-
-        return ResponseEntity.ok(buildAuthResponse(user, null));
-    }
-
-    // 3. Login
-    @PostMapping("/auth/login")
-    public ResponseEntity<?> login(@RequestBody Map<String, String> req) {
-        String email = req.get("email");
-        String password = req.get("password");
-        if (email == null || password == null) {
-            return ResponseEntity.badRequest().body(Map.of("error", "Email and password are required"));
-        }
-
-        String emailHash = crypto.sha256(email);
-        Optional<User> opt = userRepo.findByEmailHash(emailHash);
-
-        if (opt.isEmpty() || opt.get().getPasswordHash() == null
-                || !crypto.verifyPassword(password, opt.get().getPasswordHash())) {
-            return ResponseEntity.status(401).body(Map.of(
-                    "error", "Invalid email or password (or sign in with Google)"
-            ));
-        }
-
-        User user = opt.get();
-        List<HomeMember> memberships = memberRepo.findAllByUserIdOrderByIdDesc(user.getId());
-        HomeMember activeMembership = memberships.stream()
-                .filter(m -> "APPROVED".equals(m.getStatus()))
-                .findFirst()
-                .orElse(memberships.isEmpty() ? null : memberships.get(0));
-
-        if (activeMembership != null && !"APPROVED".equals(activeMembership.getStatus())) {
-            return ResponseEntity.status(403).body(Map.of(
-                    "error", "Admin approval pending or access revoked",
-                    "status", activeMembership.getStatus()
-            ));
-        }
-
-        user.setSessionToken(UUID.randomUUID().toString());
-        user.setLastActiveAt(LocalDateTime.now());
-        userRepo.save(user);
-
-        return ResponseEntity.ok(buildAuthResponse(user, activeMembership));
-    }
-
-    // 4. Check Access (Auto-Logout if Admin revoked or forced logout)
-    @GetMapping("/auth/check-access")
-    public ResponseEntity<?> checkAccess(@RequestHeader("Authorization") String token) {
-        Optional<User> opt = userRepo.findBySessionToken(token);
-        if (opt.isEmpty()) {
-            return ResponseEntity.status(401).body(Map.of("error", "Session expired or logged out by Admin"));
-        }
-
-        User user = opt.get();
-        List<HomeMember> memberships = memberRepo.findAllByUserIdOrderByIdDesc(user.getId());
-        HomeMember activeMembership = memberships.stream()
-                .filter(m -> "APPROVED".equals(m.getStatus()))
-                .findFirst()
-                .orElse(memberships.isEmpty() ? null : memberships.get(0));
-
-        if (activeMembership != null && !"APPROVED".equals(activeMembership.getStatus())) {
-            return ResponseEntity.status(403).body(Map.of("error", "Access revoked by Admin"));
-        }
-
-        user.setLastActiveAt(LocalDateTime.now());
-        userRepo.save(user);
-        return ResponseEntity.ok(Map.of("status", "ACTIVE"));
-    }
-
-    // 5. Create Home (User becomes ADMIN)
+    // 6. Create Home (User becomes ADMIN)
     @PostMapping("/homes/create")
     public ResponseEntity<?> createHome(@RequestHeader("Authorization") String token,
                                         @RequestBody Map<String, String> req) {
@@ -308,7 +283,7 @@ public class SmartHomeController {
         String code = "BMK-" + (1000 + new Random().nextInt(9000));
 
         Home home = new Home();
-        home.setHomeName(req.getOrDefault("homeName", "My Smart Home"));
+        home.setHomeName(req.getOrDefault("homeName", "BMK HOMES AUTO"));
         home.setJoinCode(code);
         home.setAdminId(user.getId());
         home.setLayoutJson(req.getOrDefault("layoutJson", "[]"));
@@ -321,33 +296,54 @@ public class SmartHomeController {
         admin.setStatus("APPROVED");
         memberRepo.save(admin);
 
-        return ResponseEntity.ok(Map.of("homeId", home.getId(), "joinCode", code, "role", "ADMIN"));
+        return ResponseEntity.ok(Map.of(
+                "homeId", home.getId(),
+                "homeName", home.getHomeName(),
+                "joinCode", code,
+                "role", "ADMIN"
+        ));
     }
 
-    // 6. Join Home (Creates PENDING request & logs user out until Admin approves)
+    // 7. Join Home (Keeps sessionToken active so user can still access app/other homes)
     @PostMapping("/homes/join")
     public ResponseEntity<?> joinHome(@RequestHeader("Authorization") String token,
-                                      @RequestBody Map<String, String> req) {
+                                      @RequestBody Map<String, Object> req) {
         User user = userRepo.findBySessionToken(token).orElseThrow();
-        Optional<Home> homeOpt = homeRepo.findByJoinCode(req.get("joinCode").toUpperCase());
+        String rawCode = Objects.toString(req.get("joinCode"), "").trim().toUpperCase(Locale.ROOT);
+        Optional<Home> homeOpt = homeRepo.findByJoinCode(rawCode);
         if (homeOpt.isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of("error", "Invalid Home Code"));
         }
 
-        HomeMember member = new HomeMember();
-        member.setHomeId(homeOpt.get().getId());
-        member.setUserId(user.getId());
-        member.setRole("MEMBER");
-        member.setStatus("PENDING");
-        memberRepo.save(member);
+        Home home = homeOpt.get();
+        String requestedRole = Objects.toString(req.get("requestedRole"), "MEMBER").toUpperCase(Locale.ROOT);
+        if (!"GUEST".equals(requestedRole)) requestedRole = "MEMBER";
 
-        user.setSessionToken(null);
-        userRepo.save(user);
+        HomeMember member = memberRepo.findByHomeIdAndUserId(home.getId(), user.getId())
+                .orElseGet(() -> {
+                    HomeMember m = new HomeMember();
+                    m.setHomeId(home.getId());
+                    m.setUserId(user.getId());
+                    return m;
+                });
 
-        return ResponseEntity.ok(Map.of("message", "Request sent to Admin. Wait for approval."));
+        if (!"ADMIN".equalsIgnoreCase(member.getRole())) {
+            member.setRole(requestedRole);
+            member.setStatus("PENDING");
+            memberRepo.save(member);
+        }
+
+        return ResponseEntity.ok(Map.of(
+                "homeId", home.getId(),
+                "homeName", home.getHomeName(),
+                "joinCode", home.getJoinCode(),
+                "role", member.getRole(),
+                "status", member.getStatus(),
+                "message", "Request sent to Admin. Wait for approval."
+        ));
     }
 
-    // 7. Admin: View All Active & Pending Members
+    // 8. Admin: View All Active & Pending Members (ADMIN pinned first)
     @GetMapping("/homes/{homeId}/members")
     public ResponseEntity<?> getMembers(@RequestHeader("Authorization") String token, @PathVariable Long homeId) {
         User admin = userRepo.findBySessionToken(token).orElseThrow();
@@ -356,7 +352,7 @@ public class SmartHomeController {
             return ResponseEntity.status(403).body(Map.of("error", "Admin only"));
         }
 
-        var result = new ArrayList<>();
+        List> result = new ArrayList<>();
         for (HomeMember m : memberRepo.findByHomeId(homeId)) {
             userRepo.findById(m.getUserId()).ifPresent(u -> {
                 Map<String, Object> map = new HashMap<>();
@@ -371,31 +367,56 @@ public class SmartHomeController {
                 result.add(map);
             });
         }
+        result.sort((a, b) -> {
+            int aAdm = "ADMIN".equals(a.get("role")) ? 0 : 1;
+            int bAdm = "ADMIN".equals(b.get("role")) ? 0 : 1;
+            return Integer.compare(aAdm, bAdm);
+        });
         return ResponseEntity.ok(result);
     }
 
-    // 8. Admin: Approve / Reject / Force Logout / Revoke Member
+    // 9. Admin: Approve / Guest / Force Logout / Revoke Member
     @PutMapping("/homes/{homeId}/members/{targetUserId}")
     public ResponseEntity<?> manageMember(@RequestHeader("Authorization") String token,
                                           @PathVariable Long homeId,
                                           @PathVariable Long targetUserId,
-                                          @RequestBody Map<String, String> req) {
+                                          @RequestBody Map<String, Object> req) {
         User admin = userRepo.findBySessionToken(token).orElseThrow();
         Home home = homeRepo.findById(homeId).orElseThrow();
         if (!home.getAdminId().equals(admin.getId())) {
             return ResponseEntity.status(403).body(Map.of("error", "Admin only"));
         }
+        if (targetUserId.equals(admin.getId())) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Admin cannot modify their own access"));
+        }
 
-        String action = req.get("action");
+        String action = Objects.toString(req.get("action"), "").toUpperCase(Locale.ROOT);
         HomeMember member = memberRepo.findByHomeIdAndUserId(homeId, targetUserId).orElseThrow();
+        if ("ADMIN".equalsIgnoreCase(member.getRole())) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Cannot modify ADMIN member"));
+        }
+
         User targetUser = userRepo.findById(targetUserId).orElseThrow();
 
         if ("APPROVE".equals(action)) {
-            long count = memberRepo.countByHomeIdAndStatus(homeId, "APPROVED");
-            if (count >= 10) {
-                return ResponseEntity.badRequest().body(Map.of("error", "Max 10 members limit reached"));
+            if (!"APPROVED".equals(member.getStatus())) {
+                long count = memberRepo.countByHomeIdAndStatus(homeId, "APPROVED");
+                if (count >= 10) {
+                    return ResponseEntity.badRequest().body(Map.of("error", "Max 10 members limit reached"));
+                }
             }
             member.setStatus("APPROVED");
+            if (req.get("role") != null) {
+                String r = req.get("role").toString().toUpperCase(Locale.ROOT);
+                if ("MEMBER".equals(r) || "GUEST".equals(r)) {
+                    member.setRole(r);
+                }
+            }
+            if (req.get("guestExpiresAt") != null) {
+                try {
+                    Instant.parse(req.get("guestExpiresAt").toString());
+                } catch (Exception ignored) {}
+            }
             memberRepo.save(member);
         } else if ("FORCE_LOGOUT".equals(action)) {
             targetUser.setSessionToken(null);
@@ -407,15 +428,54 @@ public class SmartHomeController {
             userRepo.save(targetUser);
         }
 
-        return ResponseEntity.ok(Map.of("message", "Action " + action + " completed"));
+        return ResponseEntity.ok(Map.of(
+                "message", "Action " + action + " completed",
+                "status", member.getStatus(),
+                "role", member.getRole()
+        ));
     }
 
-    // 9. Get & Update Shared Layout JSON
+    // 9b. Admin: Permanently Delete / Remove a Member's Access (Protects Admin Row)
+    @DeleteMapping("/homes/{homeId}/members/{targetUserId}")
+    public ResponseEntity<?> deleteMember(@RequestHeader("Authorization") String token,
+                                          @PathVariable Long homeId,
+                                          @PathVariable Long targetUserId) {
+        User admin = userRepo.findBySessionToken(token).orElseThrow();
+        Home home = homeRepo.findById(homeId).orElseThrow();
+        if (!home.getAdminId().equals(admin.getId())) {
+            return ResponseEntity.status(403).body(Map.of("error", "Admin only"));
+        }
+        if (targetUserId.equals(admin.getId())) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Admin cannot delete their own access"));
+        }
+
+        HomeMember member = memberRepo.findByHomeIdAndUserId(homeId, targetUserId).orElse(null);
+        if (member == null) {
+            return ResponseEntity.status(404).body(Map.of("error", "Member not found"));
+        }
+        if ("ADMIN".equalsIgnoreCase(member.getRole())) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Cannot remove ADMIN member"));
+        }
+
+        memberRepo.delete(member);
+        userRepo.findById(targetUserId).ifPresent(targetUser -> {
+            targetUser.setSessionToken(null);
+            userRepo.save(targetUser);
+        });
+
+        return ResponseEntity.ok(Map.of("message", "Member access deleted"));
+    }
+
+    // 10. Get & Update Shared Layout JSON
     @GetMapping("/homes/{homeId}/layout")
     public ResponseEntity<?> getLayout(@RequestHeader("Authorization") String token, @PathVariable Long homeId) {
         userRepo.findBySessionToken(token).orElseThrow();
         Home home = homeRepo.findById(homeId).orElseThrow();
-        return ResponseEntity.ok(Map.of("layoutJson", home.getLayoutJson(), "joinCode", home.getJoinCode()));
+        return ResponseEntity.ok(Map.of(
+                "homeName", home.getHomeName(),
+                "layoutJson", home.getLayoutJson() == null ? "[]" : home.getLayoutJson(),
+                "joinCode", home.getJoinCode()
+        ));
     }
 
     @PutMapping("/homes/{homeId}/layout")
@@ -430,6 +490,18 @@ public class SmartHomeController {
         home.setLayoutJson(req.get("layoutJson"));
         homeRepo.save(home);
         return ResponseEntity.ok(Map.of("message", "Layout synced to Neon DB"));
+    }
+
+    private HomeMember pickBestMembership(Long userId) {
+        List<HomeMember> memberships = memberRepo.findAllByUserIdOrderByIdDesc(userId);
+        if (memberships.isEmpty()) return null;
+        return memberships.stream()
+                .filter(m -> "ADMIN".equalsIgnoreCase(m.getRole()) && "APPROVED".equals(m.getStatus()))
+                .findFirst()
+                .orElseGet(() -> memberships.stream()
+                        .filter(m -> "APPROVED".equals(m.getStatus()))
+                        .findFirst()
+                        .orElse(memberships.get(0)));
     }
 
     private Map<String, Object> buildAuthResponse(User user, HomeMember member) {
@@ -448,6 +520,10 @@ public class SmartHomeController {
             res.put("homeId", member.getHomeId());
             res.put("role", member.getRole());
             res.put("status", member.getStatus());
+            homeRepo.findById(member.getHomeId()).ifPresent(h -> {
+                res.put("homeName", h.getHomeName());
+                res.put("joinCode", h.getJoinCode());
+            });
         }
         return res;
     }
