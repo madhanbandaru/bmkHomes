@@ -31,6 +31,69 @@ public class SmartHomeController {
         this.memberRepo = memberRepo;
         this.crypto = crypto;
     }
+    // 10. Google OAuth Login / Auto-Register
+    @PostMapping("/auth/google")
+    public ResponseEntity<?> googleAuth(@RequestBody Map<String, String> req) {
+        String idToken = req.get("idToken");
+        if (idToken == null || idToken.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Google ID Token is required"));
+        }
+
+        try {
+            org.springframework.web.client.RestTemplate rest = new org.springframework.web.client.RestTemplate();
+            String url = "https://oauth2.googleapis.com/tokeninfo?id_token=" + idToken;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> googleUser = rest.getForObject(url, Map.class);
+
+            if (googleUser == null || googleUser.get("email") == null) {
+                return ResponseEntity.status(401).body(Map.of("error", "Invalid Google token"));
+            }
+
+            // Optional security check: verify aud matches your Web Client ID
+            // String expectedClientId = "YOUR_WEB_CLIENT_ID.apps.googleusercontent.com";
+            // if (!expectedClientId.equals(googleUser.get("aud"))) { ... }
+
+            String email = googleUser.get("email").toString();
+            String name = googleUser.getOrDefault("name", "BMK User").toString();
+            String emailHash = crypto.sha256(email);
+
+            Optional<User> opt = userRepo.findByEmailHash(emailHash);
+            User user;
+            if (opt.isPresent()) {
+                user = opt.get();
+            } else {
+                user = new User();
+                user.setEncryptedName(crypto.encrypt(name));
+                user.setEncryptedEmail(crypto.encrypt(email));
+                user.setEmailHash(emailHash);
+                // Random hash since Google users won't use password login
+                user.setPasswordHash(crypto.hashPassword(UUID.randomUUID().toString()));
+                user.setGender("OTHER");
+                userRepo.save(user);
+            }
+
+            List<HomeMember> memberships = memberRepo.findAllByUserIdOrderByIdDesc(user.getId());
+            HomeMember activeMembership = memberships.stream()
+                    .filter(m -> "APPROVED".equals(m.getStatus()))
+                    .findFirst()
+                    .orElse(memberships.isEmpty() ? null : memberships.get(0));
+
+            if (activeMembership != null && !"APPROVED".equals(activeMembership.getStatus())) {
+                return ResponseEntity.status(403).body(Map.of(
+                        "error", "Admin approval pending or access revoked",
+                        "status", activeMembership.getStatus()
+                ));
+            }
+
+            user.setSessionToken(UUID.randomUUID().toString());
+            user.setLastActiveAt(LocalDateTime.now());
+            userRepo.save(user);
+
+            return ResponseEntity.ok(buildAuthResponse(user, activeMembership));
+        } catch (Exception e) {
+            return ResponseEntity.status(401).body(Map.of("error", "Google verification failed"));
+        }
+    }
     @PostMapping("/auth/forgot-password")
     public ResponseEntity<?> forgotPassword(@RequestBody Map<String, String> req) {
         String email = req.get("email");
