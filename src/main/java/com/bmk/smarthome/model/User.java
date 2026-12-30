@@ -25,4 +25,7 @@ public class User {
 
     private String sessionToken;
     private LocalDateTime lastActiveAt;
+
+    private String resetOtpHash;
+    private LocalDateTime resetOtpExpiresAt;
 }

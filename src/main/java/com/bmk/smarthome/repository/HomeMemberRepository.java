@@ -9,7 +9,7 @@ import java.util.Optional;
 
 public interface HomeMemberRepository extends JpaRepository<HomeMember, Long> {
     List<HomeMember> findByHomeId(Long homeId);
-    Optional<HomeMember> findByUserId(Long userId);
+    List<HomeMember> findAllByUserIdOrderByIdDesc(Long userId);
     Optional<HomeMember> findByHomeIdAndUserId(Long homeId, Long userId);
     long countByHomeIdAndStatus(Long homeId, String status);
 }

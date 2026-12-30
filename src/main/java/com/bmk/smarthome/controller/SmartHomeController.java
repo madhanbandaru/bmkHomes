@@ -31,7 +31,66 @@ public class SmartHomeController {
         this.memberRepo = memberRepo;
         this.crypto = crypto;
     }
+    @PostMapping("/auth/forgot-password")
+    public ResponseEntity<?> forgotPassword(@RequestBody Map<String, String> req) {
+        String email = req.get("email");
+        if (email == null || email.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Email is required"));
+        }
 
+        String emailHash = crypto.sha256(email);
+        Optional<User> opt = userRepo.findByEmailHash(emailHash);
+
+        // Avoid leaking whether an email exists
+        if (opt.isEmpty()) {
+            return ResponseEntity.ok(Map.of("message", "If that email is registered, an OTP has been sent."));
+        }
+
+        User user = opt.get();
+        String otp = String.format("%06d", new Random().nextInt(1_000_000));
+        user.setResetOtpHash(crypto.sha256(otp));
+        user.setResetOtpExpiresAt(LocalDateTime.now().plusMinutes(10));
+        userRepo.save(user);
+
+        // TODO: Send `otp` via JavaMailSender / Brevo / SendGrid / Resend
+        System.out.println("BMK RESET OTP for " + email.trim().toLowerCase() + ": " + otp);
+
+        return ResponseEntity.ok(Map.of("message", "OTP sent to your email (valid for 10 mins)."));
+    }
+
+    @PostMapping("/auth/reset-password")
+    public ResponseEntity<?> resetPassword(@RequestBody Map<String, String> req) {
+        String email = req.get("email");
+        String otp = req.get("otp");
+        String newPassword = req.get("newPassword");
+
+        if (email == null || otp == null || newPassword == null || newPassword.length() < 6) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Email, OTP, and password (min 6 chars) are required"));
+        }
+
+        Optional<User> opt = userRepo.findByEmailHash(crypto.sha256(email));
+        if (opt.isEmpty()) {
+            return ResponseEntity.status(400).body(Map.of("error", "Invalid OTP or email"));
+        }
+
+        User user = opt.get();
+        if (user.getResetOtpHash() == null || user.getResetOtpExpiresAt() == null
+                || LocalDateTime.now().isAfter(user.getResetOtpExpiresAt())) {
+            return ResponseEntity.status(400).body(Map.of("error", "OTP expired. Request a new one."));
+        }
+
+        if (!user.getResetOtpHash().equals(crypto.sha256(otp.trim()))) {
+            return ResponseEntity.status(400).body(Map.of("error", "Invalid OTP"));
+        }
+
+        user.setPasswordHash(crypto.hashPassword(newPassword));
+        user.setResetOtpHash(null);
+        user.setResetOtpExpiresAt(null);
+        user.setSessionToken(null); // Force re-login on all devices
+        userRepo.save(user);
+
+        return ResponseEntity.ok(Map.of("message", "Password updated. Please login with your new password."));
+    }
     // 1. Health Check (for Render & UptimeRobot)
     @GetMapping("/health")
     public Map<String, String> health() {
@@ -62,21 +121,30 @@ public class SmartHomeController {
     // 3. Login
     @PostMapping("/auth/login")
     public ResponseEntity<?> login(@RequestBody Map<String, String> req) {
-        String emailHash = crypto.sha256(req.get("email"));
+        String email = req.get("email");
+        String password = req.get("password");
+        if (email == null || password == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Email and password are required"));
+        }
+
+        String emailHash = crypto.sha256(email);
         Optional<User> opt = userRepo.findByEmailHash(emailHash);
 
-        if (opt.isEmpty() || !crypto.verifyPassword(req.get("password"), opt.get().getPasswordHash())) {
+        if (opt.isEmpty() || !crypto.verifyPassword(password, opt.get().getPasswordHash())) {
             return ResponseEntity.status(401).body(Map.of("error", "Invalid email or password"));
         }
 
         User user = opt.get();
-        Optional<HomeMember> membership = memberRepo.findByUserId(user.getId());
+        List<HomeMember> memberships = memberRepo.findAllByUserIdOrderByIdDesc(user.getId());
+        HomeMember activeMembership = memberships.stream()
+                .filter(m -> "APPROVED".equals(m.getStatus()))
+                .findFirst()
+                .orElse(memberships.isEmpty() ? null : memberships.get(0));
 
-        // Admin approval lekapothe login block
-        if (membership.isPresent() && !membership.get().getStatus().equals("APPROVED")) {
+        if (activeMembership != null && !"APPROVED".equals(activeMembership.getStatus())) {
             return ResponseEntity.status(403).body(Map.of(
                     "error", "Admin approval pending or access revoked",
-                    "status", membership.get().getStatus()
+                    "status", activeMembership.getStatus()
             ));
         }
 
@@ -84,9 +152,10 @@ public class SmartHomeController {
         user.setLastActiveAt(LocalDateTime.now());
         userRepo.save(user);
 
-        return ResponseEntity.ok(buildAuthResponse(user, membership.orElse(null)));
+        return ResponseEntity.ok(buildAuthResponse(user, activeMembership));
     }
 
+    // 4. Check Access (Auto-Logout if Admin revoked or forced logout)
     // 4. Check Access (Auto-Logout if Admin revoked or forced logout)
     @GetMapping("/auth/check-access")
     public ResponseEntity<?> checkAccess(@RequestHeader("Authorization") String token) {
@@ -96,8 +165,13 @@ public class SmartHomeController {
         }
 
         User user = opt.get();
-        Optional<HomeMember> membership = memberRepo.findByUserId(user.getId());
-        if (membership.isPresent() && !membership.get().getStatus().equals("APPROVED")) {
+        List<HomeMember> memberships = memberRepo.findAllByUserIdOrderByIdDesc(user.getId());
+        HomeMember activeMembership = memberships.stream()
+                .filter(m -> "APPROVED".equals(m.getStatus()))
+                .findFirst()
+                .orElse(memberships.isEmpty() ? null : memberships.get(0));
+
+        if (activeMembership != null && !"APPROVED".equals(activeMembership.getStatus())) {
             return ResponseEntity.status(403).body(Map.of("error", "Access revoked by Admin"));
         }
 
