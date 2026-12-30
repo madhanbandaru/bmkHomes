@@ -7,6 +7,7 @@ import com.bmk.smarthome.repository.HomeMemberRepository;
 import com.bmk.smarthome.repository.HomeRepository;
 import com.bmk.smarthome.repository.UserRepository;
 import com.bmk.smarthome.util.CryptoUtil;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -23,6 +24,9 @@ public class SmartHomeController {
     private final HomeMemberRepository memberRepo;
     private final CryptoUtil crypto;
 
+    @Value("${app.google.web-client-id:}")
+    private String googleWebClientId;
+
     public SmartHomeController(UserRepository userRepo, HomeRepository homeRepo,
                                HomeMemberRepository memberRepo, CryptoUtil crypto) {
         this.userRepo = userRepo;
@@ -30,9 +34,8 @@ public class SmartHomeController {
         this.memberRepo = memberRepo;
         this.crypto = crypto;
     }
-    // 10. Google OAuth Login / Auto-Register
-    // 10. Google OAuth Login / Auto-Register
-    // 10. Google OAuth Login / Auto-Register
+
+    // 10. Google OAuth Login / Auto-Register (Linked by googleId + emailHash)
     @PostMapping("/auth/google")
     public ResponseEntity<?> googleAuth(@RequestBody Map<String, String> req) {
         String idToken = req.get("idToken");
@@ -59,32 +62,51 @@ public class SmartHomeController {
                     org.springframework.boot.json.JsonParserFactory.getJsonParser();
             Map<String, Object> googleUser = jsonParser.parseMap(response.body());
 
-            if (googleUser.get("email") == null) {
+            Object emailObj = googleUser.get("email");
+            if (emailObj == null) {
                 return ResponseEntity.status(401).body(Map.of("error", "Invalid Google token"));
             }
 
-            // Optional: verify aud matches your Web Client ID
-            // String expectedClientId = "YOUR_WEB_CLIENT_ID.apps.googleusercontent.com";
-            // if (!expectedClientId.equals(googleUser.get("aud"))) {
-            //     return ResponseEntity.status(401).body(Map.of("error", "Token audience mismatch"));
-            // }
+            Object emailVerifiedObj = googleUser.get("email_verified");
+            if (emailVerifiedObj != null && !"true".equalsIgnoreCase(emailVerifiedObj.toString())) {
+                return ResponseEntity.status(401).body(Map.of("error", "Google email is not verified"));
+            }
 
-            String email = googleUser.get("email").toString();
+            if (googleWebClientId != null && !googleWebClientId.isBlank()) {
+                Object audObj = googleUser.get("aud");
+                if (audObj == null || !googleWebClientId.trim().equals(audObj.toString().trim())) {
+                    return ResponseEntity.status(401).body(Map.of("error", "Token audience mismatch"));
+                }
+            }
+
+            String email = emailObj.toString().trim().toLowerCase(Locale.ROOT);
+            String googleSub = googleUser.get("sub") != null ? googleUser.get("sub").toString() : null;
             String name = googleUser.getOrDefault("name", "BMK User").toString();
             String emailHash = crypto.sha256(email);
 
-            Optional<User> opt = userRepo.findByEmailHash(emailHash);
+            Optional<User> opt = (googleSub != null)
+                    ? userRepo.findByGoogleId(googleSub).or(() -> userRepo.findByEmailHash(emailHash))
+                    : userRepo.findByEmailHash(emailHash);
+
             User user;
             if (opt.isPresent()) {
                 user = opt.get();
+                if (user.getGoogleId() == null && googleSub != null) {
+                    user.setGoogleId(googleSub);
+                }
+                if ("LOCAL".equals(user.getAuthProvider())) {
+                    user.setAuthProvider("LOCAL_AND_GOOGLE");
+                }
             } else {
                 user = new User();
                 user.setEncryptedName(crypto.encrypt(name));
                 user.setEncryptedEmail(crypto.encrypt(email));
                 user.setEmailHash(emailHash);
-                user.setPasswordHash(crypto.hashPassword(UUID.randomUUID().toString()));
+                user.setGoogleId(googleSub);
+                user.setPasswordHash(null);
+                user.setAuthProvider("GOOGLE");
                 user.setGender("OTHER");
-                userRepo.save(user);
+                user = userRepo.save(user);
             }
 
             List<HomeMember> memberships = memberRepo.findAllByUserIdOrderByIdDesc(user.getId());
@@ -109,6 +131,7 @@ public class SmartHomeController {
             return ResponseEntity.status(401).body(Map.of("error", "Google verification failed"));
         }
     }
+
     @PostMapping("/auth/forgot-password")
     public ResponseEntity<?> forgotPassword(@RequestBody Map<String, String> req) {
         String email = req.get("email");
@@ -119,7 +142,6 @@ public class SmartHomeController {
         String emailHash = crypto.sha256(email);
         Optional<User> opt = userRepo.findByEmailHash(emailHash);
 
-        // Avoid leaking whether an email exists
         if (opt.isEmpty()) {
             return ResponseEntity.ok(Map.of("message", "If that email is registered, an OTP has been sent."));
         }
@@ -130,7 +152,6 @@ public class SmartHomeController {
         user.setResetOtpExpiresAt(LocalDateTime.now().plusMinutes(10));
         userRepo.save(user);
 
-        // TODO: Send `otp` via JavaMailSender / Brevo / SendGrid / Resend
         System.out.println("BMK RESET OTP for " + email.trim().toLowerCase() + ": " + otp);
 
         return ResponseEntity.ok(Map.of("message", "OTP sent to your email (valid for 10 mins)."));
@@ -162,13 +183,17 @@ public class SmartHomeController {
         }
 
         user.setPasswordHash(crypto.hashPassword(newPassword));
+        if ("GOOGLE".equals(user.getAuthProvider())) {
+            user.setAuthProvider("LOCAL_AND_GOOGLE");
+        }
         user.setResetOtpHash(null);
         user.setResetOtpExpiresAt(null);
-        user.setSessionToken(null); // Force re-login on all devices
+        user.setSessionToken(null);
         userRepo.save(user);
 
         return ResponseEntity.ok(Map.of("message", "Password updated. Please login with your new password."));
     }
+
     // 1. Health Check (for Render & UptimeRobot)
     @GetMapping("/health")
     public Map<String, String> health() {
@@ -178,17 +203,32 @@ public class SmartHomeController {
     // 2. Register (Name & Email Encrypted + Password Hashed)
     @PostMapping("/auth/register")
     public ResponseEntity<?> register(@RequestBody Map<String, String> req) {
-        String emailHash = crypto.sha256(req.get("email"));
-        if (userRepo.findByEmailHash(emailHash).isPresent()) {
+        String rawEmail = req.get("email");
+        String rawPassword = req.get("password");
+        if (rawEmail == null || rawEmail.isBlank() || rawPassword == null || rawPassword.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Email and password are required"));
+        }
+
+        String normalizedEmail = rawEmail.trim().toLowerCase(Locale.ROOT);
+        String emailHash = crypto.sha256(normalizedEmail);
+        Optional<User> existingOpt = userRepo.findByEmailHash(emailHash);
+        if (existingOpt.isPresent()) {
+            User existing = existingOpt.get();
+            if (existing.getPasswordHash() == null && existing.getGoogleId() != null) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "error", "This email is registered with Google. Sign in with Google or use Forgot Password."
+                ));
+            }
             return ResponseEntity.badRequest().body(Map.of("error", "Email already registered"));
         }
 
         User user = new User();
-        user.setEncryptedName(crypto.encrypt(req.get("name")));
-        user.setEncryptedEmail(crypto.encrypt(req.get("email")));
+        user.setEncryptedName(crypto.encrypt(req.getOrDefault("name", "BMK User")));
+        user.setEncryptedEmail(crypto.encrypt(normalizedEmail));
         user.setEmailHash(emailHash);
-        user.setPasswordHash(crypto.hashPassword(req.get("password")));
+        user.setPasswordHash(crypto.hashPassword(rawPassword));
         user.setGender(req.getOrDefault("gender", "OTHER").toUpperCase());
+        user.setAuthProvider("LOCAL");
         user.setSessionToken(UUID.randomUUID().toString());
         user.setLastActiveAt(LocalDateTime.now());
         userRepo.save(user);
@@ -208,8 +248,11 @@ public class SmartHomeController {
         String emailHash = crypto.sha256(email);
         Optional<User> opt = userRepo.findByEmailHash(emailHash);
 
-        if (opt.isEmpty() || !crypto.verifyPassword(password, opt.get().getPasswordHash())) {
-            return ResponseEntity.status(401).body(Map.of("error", "Invalid email or password"));
+        if (opt.isEmpty() || opt.get().getPasswordHash() == null
+                || !crypto.verifyPassword(password, opt.get().getPasswordHash())) {
+            return ResponseEntity.status(401).body(Map.of(
+                    "error", "Invalid email or password (or sign in with Google)"
+            ));
         }
 
         User user = opt.get();
@@ -233,7 +276,6 @@ public class SmartHomeController {
         return ResponseEntity.ok(buildAuthResponse(user, activeMembership));
     }
 
-    // 4. Check Access (Auto-Logout if Admin revoked or forced logout)
     // 4. Check Access (Auto-Logout if Admin revoked or forced logout)
     @GetMapping("/auth/check-access")
     public ResponseEntity<?> checkAccess(@RequestHeader("Authorization") String token) {
@@ -299,7 +341,6 @@ public class SmartHomeController {
         member.setStatus("PENDING");
         memberRepo.save(member);
 
-        // Clear session until Admin approves
         user.setSessionToken(null);
         userRepo.save(user);
 
@@ -345,7 +386,7 @@ public class SmartHomeController {
             return ResponseEntity.status(403).body(Map.of("error", "Admin only"));
         }
 
-        String action = req.get("action"); // APPROVE, FORCE_LOGOUT, REVOKE
+        String action = req.get("action");
         HomeMember member = memberRepo.findByHomeIdAndUserId(homeId, targetUserId).orElseThrow();
         User targetUser = userRepo.findById(targetUserId).orElseThrow();
 
