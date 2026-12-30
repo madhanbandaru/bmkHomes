@@ -1,6 +1,5 @@
 package com.bmk.smarthome.controller;
 
-
 import com.bmk.smarthome.model.Home;
 import com.bmk.smarthome.model.HomeMember;
 import com.bmk.smarthome.model.User;
@@ -32,6 +31,8 @@ public class SmartHomeController {
         this.crypto = crypto;
     }
     // 10. Google OAuth Login / Auto-Register
+    // 10. Google OAuth Login / Auto-Register
+    // 10. Google OAuth Login / Auto-Register
     @PostMapping("/auth/google")
     public ResponseEntity<?> googleAuth(@RequestBody Map<String, String> req) {
         String idToken = req.get("idToken");
@@ -40,18 +41,33 @@ public class SmartHomeController {
         }
 
         try {
-            org.springframework.web.client.RestTemplate rest = new org.springframework.web.client.RestTemplate();
-            String url = "https://oauth2.googleapis.com/tokeninfo?id_token=" + idToken;
-            @SuppressWarnings("unchecked")
-            Map<String, Object> googleUser = rest.getForObject(url, Map.class);
+            java.net.http.HttpClient httpClient = java.net.http.HttpClient.newHttpClient();
+            String encodedToken = java.net.URLEncoder.encode(idToken, java.nio.charset.StandardCharsets.UTF_8);
+            java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("https://oauth2.googleapis.com/tokeninfo?id_token=" + encodedToken))
+                    .GET()
+                    .build();
 
-            if (googleUser == null || googleUser.get("email") == null) {
+            java.net.http.HttpResponse<String> response =
+                    httpClient.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+
+            if (response.statusCode() != 200) {
                 return ResponseEntity.status(401).body(Map.of("error", "Invalid Google token"));
             }
 
-            // Optional security check: verify aud matches your Web Client ID
+            org.springframework.boot.json.JsonParser jsonParser =
+                    org.springframework.boot.json.JsonParserFactory.getJsonParser();
+            Map<String, Object> googleUser = jsonParser.parseMap(response.body());
+
+            if (googleUser.get("email") == null) {
+                return ResponseEntity.status(401).body(Map.of("error", "Invalid Google token"));
+            }
+
+            // Optional: verify aud matches your Web Client ID
             // String expectedClientId = "YOUR_WEB_CLIENT_ID.apps.googleusercontent.com";
-            // if (!expectedClientId.equals(googleUser.get("aud"))) { ... }
+            // if (!expectedClientId.equals(googleUser.get("aud"))) {
+            //     return ResponseEntity.status(401).body(Map.of("error", "Token audience mismatch"));
+            // }
 
             String email = googleUser.get("email").toString();
             String name = googleUser.getOrDefault("name", "BMK User").toString();
@@ -66,7 +82,6 @@ public class SmartHomeController {
                 user.setEncryptedName(crypto.encrypt(name));
                 user.setEncryptedEmail(crypto.encrypt(email));
                 user.setEmailHash(emailHash);
-                // Random hash since Google users won't use password login
                 user.setPasswordHash(crypto.hashPassword(UUID.randomUUID().toString()));
                 user.setGender("OTHER");
                 userRepo.save(user);
